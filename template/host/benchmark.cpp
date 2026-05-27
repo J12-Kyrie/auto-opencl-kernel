@@ -60,15 +60,15 @@ struct KernelArg {
     std::string type;       // buffer_read, buffer_write, buffer_rw, int, float
     std::string size_expr;  // for buffers
     std::string source;     // "problem_size" or empty
-    double literal;         // for int/float with fixed value
-    bool has_literal;
+    double literal = 0.0;   // for int/float with fixed value
+    bool has_literal = false;
 };
 
 struct KernelDef {
     std::string function;
-    int ndim;
+    int ndim = 1;
     std::string global_size_expr;
-    size_t local_work_size;  // 0 = NULL
+    size_t local_work_size = 0;  // 0 = NULL
     std::vector<KernelArg> args;
 };
 
@@ -77,9 +77,9 @@ struct ProblemSize {
 };
 
 struct CorrectnessConfig {
-    bool enabled;
-    std::string mode;  // cpu_baseline, gold_file, none
-    double tolerance;
+    bool enabled = false;
+    std::string mode = "none";  // cpu_baseline, gold_file, none
+    double tolerance = 0.001;
 };
 
 struct KernelConfig {
@@ -140,20 +140,24 @@ static KernelConfig parseKernelToml(const std::string& path) {
     KernelDef* current_kernel = nullptr;
 
     while (std::getline(f, line)) {
+        size_t comment = line.find('#');
+        if (comment != std::string::npos) line = line.substr(0, comment);
         line = trim(line);
         if (line.empty() || line[0] == '#') continue;
 
         // Section header
         if (line[0] == '[') {
-            if (startsWith(line, "[[kernels")) {
-                cfg.kernels.emplace_back();
-                current_kernel = &cfg.kernels.back();
-                subsection = "kernels";
-            } else if (startsWith(line, "[[kernels.args")) {
+            if (startsWith(line, "[[kernels.args")) {
                 if (current_kernel) {
                     current_kernel->args.emplace_back();
+                    section = "kernels.args";
                     subsection = "kernels.args";
                 }
+            } else if (startsWith(line, "[[kernels")) {
+                cfg.kernels.emplace_back();
+                current_kernel = &cfg.kernels.back();
+                section = "kernels";
+                subsection = "kernels";
             } else if (line == "[kernel]") {
                 section = "kernel"; subsection = ""; current_kernel = nullptr;
             } else if (line == "[problem_sizes]") {
@@ -293,6 +297,39 @@ static bool buildProgram(cl_context ctx, cl_device_id dev, cl_program* prog,
 extern void cpu_baseline(const std::vector<float>& input, std::vector<float>& output, int N)
     __attribute__((weak));
 
+struct KernelInstance {
+    cl_kernel kernel;
+    std::vector<KernelArg> args;
+    int ndim;
+    std::string global_size_expr;
+    size_t local_work_size;
+};
+
+struct WorkSize {
+    size_t global[2] = {1, 1};
+    size_t local_value = 0;
+    size_t* local_ptr = nullptr;
+    int ndim = 1;
+};
+
+static WorkSize evalWorkSize(const KernelInstance& inst,
+                             const std::map<std::string, double>& vars) {
+    WorkSize ws;
+    ws.ndim = inst.ndim;
+    std::string expr = trim(inst.global_size_expr);
+    if (!expr.empty() && expr.front() == '[') {
+        std::string inner = expr.substr(1, expr.size() - 2);
+        size_t comma = inner.find(',');
+        ws.global[0] = (size_t)evalExpr(trim(inner.substr(0, comma)), vars);
+        ws.global[1] = (size_t)evalExpr(trim(inner.substr(comma + 1)), vars);
+    } else {
+        ws.global[0] = (size_t)evalExpr(expr, vars);
+    }
+    ws.local_value = inst.local_work_size;
+    ws.local_ptr = (ws.local_value > 0) ? &ws.local_value : NULL;
+    return ws;
+}
+
 // ---- Main ----
 int main(int argc, char** argv) {
     // Parse CLI
@@ -339,18 +376,15 @@ int main(int argc, char** argv) {
     }
 
     // Init OpenCL
-    cl_platform_id plat; cl_device_id dev; cl_context ctx; cl_command_queue queue; cl_program prog;
+    cl_platform_id plat = nullptr;
+    cl_device_id dev = nullptr;
+    cl_context ctx = nullptr;
+    cl_command_queue queue = nullptr;
+    cl_program prog = nullptr;
     if (!initOpenCL(&plat, &dev, &ctx, &queue)) return 1;
     if (!buildProgram(ctx, dev, &prog, kernel_path)) return 1;
 
     // Create kernels and their arg metadata
-    struct KernelInstance {
-        cl_kernel kernel;
-        std::vector<KernelArg> args;
-        int ndim;
-        std::string global_size_expr;
-        size_t local_work_size;
-    };
     std::vector<KernelInstance> instances;
 
     for (auto& kd : cfg.kernels) {
@@ -396,35 +430,59 @@ int main(int argc, char** argv) {
         std::map<std::string, cl_mem> named_buffers;
 
         // Allocate buffers and set args for each kernel instance
-        bool alloc_ok = true;
+        // Pass 1: collect combined buffer requirements for pipeline reuse
+        struct BufReq { size_t bytes; cl_mem_flags flags; bool is_out; };
+        std::map<std::string, BufReq> buf_reqs;
         for (auto& inst : instances) {
-            for (size_t ai = 0; ai < inst.args.size(); ai++) {
-                auto& arg = inst.args[ai];
+            for (auto& arg : inst.args) {
                 if (startsWith(arg.type, "buffer")) {
                     size_t bytes = (size_t)evalExpr(arg.size_expr, vars);
-                    cl_int cerr;
                     cl_mem_flags flags = CL_MEM_READ_WRITE;
                     if (arg.type == "buffer_read") flags = CL_MEM_READ_ONLY;
                     else if (arg.type == "buffer_write") flags = CL_MEM_WRITE_ONLY;
-                    cl_mem buf = clCreateBuffer(ctx, flags, bytes, NULL, &cerr);
-                    if (cerr != CL_SUCCESS) {
-                        fprintf(stderr, "Buffer alloc failed for %s (%zu bytes): %d\n",
-                                arg.name.c_str(), bytes, cerr);
-                        alloc_ok = false; break;
-                    }
                     bool is_out = (arg.type == "buffer_write" || arg.type == "buffer_rw");
-                    buffers.push_back({buf, is_out});
-                    named_buffers[arg.name] = buf;
+                    auto it = buf_reqs.find(arg.name);
+                    if (it != buf_reqs.end()) {
+                        // Pipeline buffer: shared across stages must be READ_WRITE
+                        it->second.flags = CL_MEM_READ_WRITE;
+                        it->second.is_out = it->second.is_out || is_out;
+                    } else {
+                        buf_reqs[arg.name] = {bytes, flags, is_out};
+                    }
+                }
+            }
+        }
+        // Pass 2: allocate once per unique buffer name with combined flags
+        bool alloc_ok = true;
+        for (auto& [name, req] : buf_reqs) {
+            cl_int cerr;
+            cl_mem buf = clCreateBuffer(ctx, req.flags, req.bytes, NULL, &cerr);
+            if (cerr != CL_SUCCESS) {
+                fprintf(stderr, "Buffer alloc failed for %s (%zu bytes): %d\n",
+                        name.c_str(), req.bytes, cerr);
+                alloc_ok = false; break;
+            }
+            buffers.push_back({buf, req.is_out});
+            named_buffers[name] = buf;
+        }
+        // Pass 3: set kernel args using allocated buffers
+        for (auto& inst : instances) {
+            if (!alloc_ok) break;
+            for (size_t ai = 0; ai < inst.args.size(); ai++) {
+                auto& arg = inst.args[ai];
+                if (startsWith(arg.type, "buffer")) {
+                    cl_mem buf = named_buffers[arg.name];
                     clSetKernelArg(inst.kernel, ai, sizeof(cl_mem), &buf);
                 } else if (arg.type == "int") {
                     int val;
-                    if (arg.source == "problem_size") val = (int)evalExpr("N", vars);
+                    if (arg.source == "problem_size") val = (int)evalExpr(arg.name, vars);
                     else if (arg.has_literal) val = (int)arg.literal;
                     else val = (int)evalExpr(arg.source.empty() ? "0" : arg.source, vars);
                     clSetKernelArg(inst.kernel, ai, sizeof(int), &val);
                 } else if (arg.type == "float") {
                     float val;
-                    if (arg.has_literal) val = (float)arg.literal;
+                    if (arg.source == "problem_size") val = (float)evalExpr(arg.name, vars);
+                    else if (arg.has_literal) val = (float)arg.literal;
                     else val = (float)evalExpr(arg.source.empty() ? "0" : arg.source, vars);
                     clSetKernelArg(inst.kernel, ai, sizeof(float), &val);
                 }
@@ -432,24 +490,6 @@ int main(int argc, char** argv) {
             if (!alloc_ok) break;
         }
         if (!alloc_ok) { all_pass = false; continue; }
-
-        // Compute global size
-        size_t global_size[2] = {1, 1};
-        int ndim = instances[0].ndim;
-        std::string gs_expr = instances[0].global_size_expr;
-
-        // Parse global_size expression (supports "N" or "[W, H]")
-        if (gs_expr.front() == '[') {
-            // 2D: [expr1, expr2]
-            std::string inner = gs_expr.substr(1, gs_expr.size() - 2);
-            size_t comma = inner.find(',');
-            global_size[0] = (size_t)evalExpr(trim(inner.substr(0, comma)), vars);
-            global_size[1] = (size_t)evalExpr(trim(inner.substr(comma + 1)), vars);
-        } else {
-            global_size[0] = (size_t)evalExpr(gs_expr, vars);
-        }
-
-        size_t* local_ws = (instances[0].local_work_size > 0) ? &instances[0].local_work_size : NULL;
 
         // Fill input buffers with synthetic data
         for (auto& bi : buffers) {
@@ -459,21 +499,31 @@ int main(int argc, char** argv) {
                 cl_mem_object_type dummy;
                 clGetMemObjectInfo(bi.buf, CL_MEM_SIZE, sizeof(size_t), &bytes, NULL);
                 std::vector<unsigned char> pattern(bytes);
-                for (size_t i = 0; i < bytes; i++) pattern[i] = (unsigned char)(i & 0xFF);
+                if (bytes % sizeof(float) == 0) {
+                    std::vector<float> floats(bytes / sizeof(float));
+                    for (size_t i = 0; i < floats.size(); i++)
+                        floats[i] = (float)(i % 1024) / 1024.0f;
+                    memcpy(pattern.data(), floats.data(), bytes);
+                } else {
+                    for (size_t i = 0; i < bytes; i++) pattern[i] = (unsigned char)(i & 0xFF);
+                }
                 clEnqueueWriteBuffer(queue, bi.buf, CL_TRUE, 0, bytes, pattern.data(), 0, NULL, NULL);
             }
         }
 
         // Warmup
         for (int w = 0; w < 10; w++) {
-            for (auto& inst : instances)
-                clEnqueueNDRangeKernel(queue, inst.kernel, ndim, NULL, global_size, local_ws, 0, NULL, NULL);
+            for (auto& inst : instances) {
+                WorkSize ws = evalWorkSize(inst, vars);
+                clEnqueueNDRangeKernel(queue, inst.kernel, ws.ndim, NULL,
+                                       ws.global, ws.local_ptr, 0, NULL, NULL);
+            }
             clFinish(queue);
         }
 
         // Timed iterations
         const int ITERS = 100;
-        double total_kernel = 0, total_all = 0;
+        double total_kernel = 0;
         std::vector<double> iter_times; iter_times.reserve(ITERS);
 
         for (int iter = 0; iter < ITERS; iter++) {
@@ -484,7 +534,8 @@ int main(int argc, char** argv) {
                 cl_event ev;
                 cl_uint num_deps = prev ? 1 : 0;
                 cl_event* deps = prev ? &prev : NULL;
-                clEnqueueNDRangeKernel(queue, inst.kernel, ndim, NULL, global_size, local_ws,
+                WorkSize ws = evalWorkSize(inst, vars);
+                clEnqueueNDRangeKernel(queue, inst.kernel, ws.ndim, NULL, ws.global, ws.local_ptr,
                                        num_deps, deps, &ev);
                 events.push_back(ev);
                 prev = ev;

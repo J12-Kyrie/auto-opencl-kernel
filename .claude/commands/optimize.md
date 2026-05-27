@@ -12,6 +12,16 @@ Fully autonomous 8-step loop. ALL decisions go through Decision Agent (fresh spa
 - Read `experiments/summary.md`, `experiments/LESSONS.md`, `experiments/BEST.md`
 - Check SSH to device
 - Check folder reservation (plan.md exists without result.md → complete that exp first)
+- Run preflight before planning:
+  ```bash
+  test -f kernel.toml
+  test -f solution/kernel.cl
+  test -f host/benchmark.cpp
+  test -f host/CMakeLists.txt
+  git diff --name-only
+  ```
+- If required files are missing, write `experiments/decision_context.md` and spawn Decision Agent for `FRAMEWORK_INVALID`.
+- If files outside `solution/kernel.cl` are dirty before a kernel experiment, write `experiments/decision_context.md` and spawn Decision Agent for scope classification.
 
 ## Step 2: PLAN — Spawn Planner Agent
 ```
@@ -41,6 +51,8 @@ Spawn Decision Agent → read decision.md → if SKIP, go back to Planner for al
 - Edit ONLY `solution/kernel.cl` (single file constraint)
 - One optimization per iteration
 - Keep kernel function signatures stable
+- Do not edit `host/benchmark.cpp`, `host/CMakeLists.txt`, `kernel.toml`, `.claude/`, or `scripts/` during kernel optimization.
+- If benchmark harness or `kernel.toml` must change, stop kernel optimization and treat it as a framework calibration requiring a new baseline.
 
 ## Step 4: VALIDATE — /benchmark quick
 - 2 resolutions (min, max). ~30 seconds.
@@ -83,6 +95,9 @@ Read experiments/decision.md → execute the decision.
 - AB_TEST → run paired A/B benchmark (3x alternating), re-spawn Decision Agent
 - EXPLORE → branch from best kernel, try new direction for 2 quick experiments
 - STOP → declare convergence, write CONVERGENCE.md, exit loop
+- SCOPE_VIOLATION → reject experiment, restore non-kernel files, do not compare metrics
+- BENCHMARK_DRIFT → mark old results non-comparable, rerun baseline before more optimization
+- FRAMEWORK_INVALID → stop loop and fix required framework/template files
 
 ## Step 8: BUDGET
 - Default: /benchmark stride 2 (~2 min)

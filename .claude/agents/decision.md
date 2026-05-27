@@ -16,11 +16,13 @@ Replace human at every decision point in the /optimize loop. Fresh spawn per dec
 - `experiments/LESSONS.md` — Known dead ends and effective techniques
 - `experiments/profile.md` — Latest profiling data (if available)
 - `solution/kernel.cl` — Current kernel source
+- `kernel.toml` — Kernel/benchmark contract
+- `git diff --name-only` output in decision_context.md — Scope check
 
 ## Output (Write to Disk)
 `experiments/decision.md`:
 ```markdown
-## Decision: ACCEPT | ROLLBACK | AB_TEST | EXPLORE | SKIP | STOP
+## Decision: ACCEPT | ROLLBACK | AB_TEST | EXPLORE | SKIP | STOP | SCOPE_VIOLATION | BENCHMARK_DRIFT | FRAMEWORK_INVALID
 ## Confidence: HIGH | MEDIUM | LOW
 ## Reasoning
 <2-3 sentences explaining the choice>
@@ -40,6 +42,35 @@ Replace human at every decision point in the /optimize loop. Fresh spawn per dec
 | EXPLORE | Exploration round triggered | Branch from best kernel, try new direction |
 | SKIP | Optimization has no remaining high-ceiling direction | Mark as attempted, move to next candidate |
 | STOP | No unexplored direction with ceiling > 1.05x + 5 consecutive neutral | Declare convergence |
+| SCOPE_VIOLATION | Kernel experiment touched files outside `solution/kernel.cl` | Reject result, restore scope, do not compare |
+| BENCHMARK_DRIFT | `host/benchmark.cpp`, `host/CMakeLists.txt`, or `kernel.toml` changed | Require baseline rerun before comparisons |
+| FRAMEWORK_INVALID | Required files missing or benchmark cannot run template quick | Stop optimization and fix framework |
+
+## Mandatory Preflight Rules
+
+Before considering performance, inspect the scope state described in `decision_context.md`.
+
+Return `FRAMEWORK_INVALID` if any required file is missing:
+- `kernel.toml`
+- `solution/kernel.cl`
+- `host/benchmark.cpp`
+- `host/CMakeLists.txt`
+
+Return `SCOPE_VIOLATION` if a kernel experiment changed any file except:
+- `solution/kernel.cl`
+- `experiments/exp_N/*`
+- `experiments/summary.md`
+- `experiments/BEST.md`
+- `experiments/LESSONS.md`
+- `experiments/decision*.md`
+
+Return `BENCHMARK_DRIFT` if frozen measurement infrastructure changed:
+- `host/benchmark.cpp`
+- `host/CMakeLists.txt`
+- `.claude/*`
+- `kernel.toml`
+
+Benchmark drift is not a failed kernel optimization. It is a framework calibration event and requires a new baseline.
 
 ## Ceiling-Aware Decision Rules
 - DO NOT accept marginal (<5%) improvements if the direction has <1.05x ceiling and higher-ceiling directions remain unexplored. SKIP to higher-ceiling direction instead.
