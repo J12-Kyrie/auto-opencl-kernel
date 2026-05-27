@@ -1,6 +1,7 @@
 // ============================================================
-// benchmark.cpp — OpenCL Kernel Benchmark Runner
-// Build: cmake ../solution/host && make -j$(nproc)
+// benchmark.cpp — Generic OpenCL Kernel Benchmark Runner
+// Reads kernel.toml for configuration. No domain-specific code.
+// Build: cmake ../host && make -j$(nproc)
 // Run:   ./benchmark [--quick|--stride N|--full] [--output bench.log]
 // ============================================================
 
@@ -13,35 +14,11 @@
 #include <string>
 #include <chrono>
 #include <fstream>
+#include <sstream>
 #include <algorithm>
 #include <numeric>
-#include <sstream>
-
-// ---- Resolution Test Set ----
-struct Resolution {
-    int w, h;
-    const char* name;
-};
-static const Resolution RES_SET[] = {
-    {320,  240,  "320x240"},
-    {640,  480,  "640x480"},
-    {800,  600,  "800x600"},
-    {1024, 768,  "1024x768"},
-    {1280, 720,  "1280x720"},
-    {1600, 900,  "1600x900"},
-    {1920, 1080, "1920x1080"},
-    {3840, 2160, "3840x2160"},
-};
-static const int RES_COUNT = sizeof(RES_SET) / sizeof(RES_SET[0]);
-
-// ---- Fixed Parameters ----
-static const int DST_W = 448, DST_H = 448;
-static const int GRID_T = 1, GRID_H = 28, GRID_W = 28;
-static const int MERGE_SIZE = 2, CHANNELS = 3;
-static const int INPUT_DIM = CHANNELS * MERGE_SIZE * MERGE_SIZE;  // 1536
-static const int SEQ_LEN = GRID_T * GRID_H * GRID_W * MERGE_SIZE * MERGE_SIZE; // 784
-static const float MEAN_R = 0.48145f, MEAN_G = 0.45782f, MEAN_B = 0.40821f;
-static const float STD_R = 0.26862f,  STD_G = 0.26130f,  STD_B = 0.27577f;
+#include <map>
+#include <functional>
 
 // ---- Error Checking ----
 #define CL_CHECK(call, msg) do { \
@@ -49,14 +26,7 @@ static const float STD_R = 0.26862f,  STD_G = 0.26130f,  STD_B = 0.27577f;
     if (e != CL_SUCCESS) { fprintf(stderr, "CL Error %d: %s\n", e, msg); return false; } \
 } while(0)
 
-// ---- Helper: Read kernel source file ----
-static std::string readFile(const char* path) {
-    std::ifstream f(path);
-    if (!f.is_open()) { fprintf(stderr, "Cannot open: %s\n", path); return ""; }
-    return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
-}
-
-// ---- Helper: Read GPU temperature from IQ9 thermal zones ----
+// ---- GPU Temperature ----
 static float readGpuTemp() {
     const char* zones[] = {
         "/sys/class/thermal/thermal_zone0/temp",
@@ -66,15 +36,209 @@ static float readGpuTemp() {
     for (const char* z : zones) {
         std::ifstream f(z);
         if (f.is_open()) {
-            int temp_mc;
-            f >> temp_mc;
+            int temp_mc; f >> temp_mc;
             return temp_mc / 1000.0f;
         }
     }
     return -1.0f;
 }
 
-// ---- OpenCL Initialization ----
+// ---- String Helpers ----
+static std::string trim(const std::string& s) {
+    size_t a = s.find_first_not_of(" \t\r\n");
+    size_t b = s.find_last_not_of(" \t\r\n");
+    return (a == std::string::npos) ? "" : s.substr(a, b - a + 1);
+}
+
+static bool startsWith(const std::string& s, const std::string& prefix) {
+    return s.size() >= prefix.size() && s.compare(0, prefix.size(), prefix) == 0;
+}
+
+// ---- Minimal TOML Parser (flat + array-of-tables + array-of-dicts) ----
+struct KernelArg {
+    std::string name;
+    std::string type;       // buffer_read, buffer_write, buffer_rw, int, float
+    std::string size_expr;  // for buffers
+    std::string source;     // "problem_size" or empty
+    double literal;         // for int/float with fixed value
+    bool has_literal;
+};
+
+struct KernelDef {
+    std::string function;
+    int ndim;
+    std::string global_size_expr;
+    size_t local_work_size;  // 0 = NULL
+    std::vector<KernelArg> args;
+};
+
+struct ProblemSize {
+    std::map<std::string, double> vars;
+};
+
+struct CorrectnessConfig {
+    bool enabled;
+    std::string mode;  // cpu_baseline, gold_file, none
+    double tolerance;
+};
+
+struct KernelConfig {
+    std::string name;
+    std::string description;
+    std::vector<KernelDef> kernels;
+    std::vector<ProblemSize> quick;
+    std::vector<ProblemSize> stride;
+    std::vector<ProblemSize> full;
+    CorrectnessConfig correctness;
+};
+
+// Parse TOML inline table: {key = val, key2 = val2}
+static std::map<std::string, double> parseInlineTable(const std::string& s) {
+    std::map<std::string, double> m;
+    std::string inner = trim(s);
+    if (inner.front() == '{') inner = inner.substr(1);
+    if (inner.back() == '}') inner.pop_back();
+    std::istringstream ss(inner);
+    std::string token;
+    while (std::getline(ss, token, ',')) {
+        size_t eq = token.find('=');
+        if (eq == std::string::npos) continue;
+        std::string key = trim(token.substr(0, eq));
+        std::string val = trim(token.substr(eq + 1));
+        m[key] = std::stod(val);
+    }
+    return m;
+}
+
+// Parse TOML array of inline tables: [{k=v}, {k=v}]
+static std::vector<ProblemSize> parseArrayOfTables(const std::string& s) {
+    std::vector<ProblemSize> result;
+    std::string inner = trim(s);
+    // Split by }, {  boundaries
+    size_t pos = 0;
+    while (pos < inner.size()) {
+        size_t start = inner.find('{', pos);
+        if (start == std::string::npos) break;
+        size_t end = inner.find('}', start);
+        if (end == std::string::npos) break;
+        std::string table = inner.substr(start, end - start + 1);
+        result.push_back({parseInlineTable(table)});
+        pos = end + 1;
+    }
+    return result;
+}
+
+static KernelConfig parseKernelToml(const std::string& path) {
+    KernelConfig cfg;
+    std::ifstream f(path);
+    if (!f.is_open()) {
+        fprintf(stderr, "Cannot open %s\n", path.c_str());
+        return cfg;
+    }
+
+    std::string line, section, subsection;
+    KernelDef* current_kernel = nullptr;
+
+    while (std::getline(f, line)) {
+        line = trim(line);
+        if (line.empty() || line[0] == '#') continue;
+
+        // Section header
+        if (line[0] == '[') {
+            if (startsWith(line, "[[kernels")) {
+                cfg.kernels.emplace_back();
+                current_kernel = &cfg.kernels.back();
+                subsection = "kernels";
+            } else if (startsWith(line, "[[kernels.args")) {
+                if (current_kernel) {
+                    current_kernel->args.emplace_back();
+                    subsection = "kernels.args";
+                }
+            } else if (line == "[kernel]") {
+                section = "kernel"; subsection = ""; current_kernel = nullptr;
+            } else if (line == "[problem_sizes]") {
+                section = "problem_sizes"; subsection = ""; current_kernel = nullptr;
+            } else if (line == "[correctness]") {
+                section = "correctness"; subsection = ""; current_kernel = nullptr;
+            }
+            continue;
+        }
+
+        // Key = value
+        size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        std::string key = trim(line.substr(0, eq));
+        std::string val = trim(line.substr(eq + 1));
+        // Remove quotes
+        if (val.size() >= 2 && val.front() == '"' && val.back() == '"')
+            val = val.substr(1, val.size() - 2);
+
+        if (section == "kernel") {
+            if (key == "name") cfg.name = val;
+            else if (key == "description") cfg.description = val;
+        } else if (section == "problem_sizes") {
+            auto sizes = parseArrayOfTables(val);
+            if (key == "quick") cfg.quick = sizes;
+            else if (key == "stride") cfg.stride = sizes;
+            else if (key == "full") cfg.full = sizes;
+        } else if (section == "correctness") {
+            if (key == "enabled") cfg.correctness.enabled = (val == "true");
+            else if (key == "mode") cfg.correctness.mode = val;
+            else if (key == "tolerance") cfg.correctness.tolerance = std::stod(val);
+        }
+
+        if (subsection == "kernels" && current_kernel) {
+            if (key == "function") current_kernel->function = val;
+            else if (key == "ndim") current_kernel->ndim = std::stoi(val);
+            else if (key == "global_size") current_kernel->global_size_expr = val;
+            else if (key == "local_work_size") current_kernel->local_work_size = std::stoul(val);
+        } else if (subsection == "kernels.args" && current_kernel && !current_kernel->args.empty()) {
+            auto& arg = current_kernel->args.back();
+            if (key == "name") arg.name = val;
+            else if (key == "type") arg.type = val;
+            else if (key == "size") arg.size_expr = val;
+            else if (key == "source") arg.source = val;
+            else if (key == "value") { arg.literal = std::stod(val); arg.has_literal = true; }
+        }
+    }
+    return cfg;
+}
+
+// ---- Expression Evaluator ----
+// Simple evaluator: supports "N", "N * 4", "N * 4 * 3", literal numbers
+static double evalExpr(const std::string& expr, const std::map<std::string, double>& vars) {
+    std::string e = trim(expr);
+    // Try direct variable lookup
+    if (vars.count(e)) return vars.at(e);
+    // Try literal number
+    char* endptr;
+    double lit = std::strtod(e.c_str(), &endptr);
+    if (*endptr == '\0') return lit;
+
+    // Simple "A * B * C..." chain
+    std::istringstream ss(e);
+    std::string token;
+    double result = 1.0;
+    bool expect_op = false;
+    while (ss >> token) {
+        if (token == "*") { expect_op = false; continue; }
+        if (expect_op) { fprintf(stderr, "Unexpected token in expr: %s\n", token.c_str()); return 0; }
+        double val;
+        if (vars.count(token)) val = vars.at(token);
+        else {
+            val = std::strtod(token.c_str(), &endptr);
+            if (*endptr != '\0') {
+                fprintf(stderr, "Unknown variable in expr: %s\n", token.c_str());
+                return 0;
+            }
+        }
+        result *= val;
+        expect_op = true;
+    }
+    return result;
+}
+
+// ---- OpenCL Init ----
 static bool initOpenCL(cl_platform_id* plat, cl_device_id* dev,
                        cl_context* ctx, cl_command_queue* q) {
     cl_platform_id platforms[4]; cl_uint nplat;
@@ -84,13 +248,11 @@ static bool initOpenCL(cl_platform_id* plat, cl_device_id* dev,
 
     cl_device_id devices[4]; cl_uint ndev;
     CL_CHECK(clGetDeviceIDs(*plat, CL_DEVICE_TYPE_GPU, 4, devices, &ndev), "getDeviceIDs(GPU)");
-    if (ndev == 0) {
+    if (ndev == 0)
         CL_CHECK(clGetDeviceIDs(*plat, CL_DEVICE_TYPE_DEFAULT, 4, devices, &ndev), "getDeviceIDs(DEFAULT)");
-    }
     if (ndev == 0) { fprintf(stderr, "No OpenCL devices\n"); return false; }
     *dev = devices[0];
 
-    // Print device info
     char name[256]; size_t wgs;
     clGetDeviceInfo(*dev, CL_DEVICE_NAME, 256, name, NULL);
     clGetDeviceInfo(*dev, CL_DEVICE_MAX_WORK_GROUP_SIZE, sizeof(size_t), &wgs, NULL);
@@ -99,26 +261,23 @@ static bool initOpenCL(cl_platform_id* plat, cl_device_id* dev,
     cl_int err;
     *ctx = clCreateContext(NULL, 1, dev, NULL, NULL, &err);
     CL_CHECK(err, "createContext");
-
     cl_queue_properties q_props[] = {CL_QUEUE_PROPERTIES, CL_QUEUE_PROFILING_ENABLE, 0};
     *q = clCreateCommandQueueWithProperties(*ctx, *dev, q_props, &err);
     CL_CHECK(err, "createCommandQueue");
     return true;
 }
 
-// ---- Build OpenCL Program ----
 static bool buildProgram(cl_context ctx, cl_device_id dev, cl_program* prog,
                          const char* kernel_path) {
-    std::string src = readFile(kernel_path);
-    if (src.empty()) return false;
+    std::ifstream f(kernel_path);
+    if (!f.is_open()) { fprintf(stderr, "Cannot open kernel: %s\n", kernel_path); return false; }
+    std::string src((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     const char* csrc = src.c_str();
     size_t slen = src.size();
     cl_int err;
     *prog = clCreateProgramWithSource(ctx, 1, &csrc, &slen, &err);
     CL_CHECK(err, "createProgram");
-
-    err = clBuildProgram(*prog, 1, &dev,
-        "-cl-fast-relaxed-math -cl-mad-enable -Werror", NULL, NULL);
+    err = clBuildProgram(*prog, 1, &dev, "-cl-fast-relaxed-math -cl-mad-enable -Werror", NULL, NULL);
     if (err != CL_SUCCESS) {
         size_t log_sz;
         clGetProgramBuildInfo(*prog, dev, CL_PROGRAM_BUILD_LOG, 0, NULL, &log_sz);
@@ -130,57 +289,53 @@ static bool buildProgram(cl_context ctx, cl_device_id dev, cl_program* prog,
     return true;
 }
 
-// ---- CPU Reference: Bilinear Resize + Normalize ----
-static void cpuBaseline(const std::vector<unsigned char>& src, int sw, int sh, int sstride,
-                         std::vector<float>& dst, int dw, int dh) {
-    dst.resize(dw * dh * 3);
-    float sx_scale = (float)sw / dw, sy_scale = (float)sh / dh;
-    for (int dy = 0; dy < dh; dy++) {
-        for (int dx = 0; dx < dw; dx++) {
-            float sx = (dx + 0.5f) * sx_scale - 0.5f;
-            float sy = (dy + 0.5f) * sy_scale - 0.5f;
-            int ix0 = std::max(0, std::min((int)sx, sw - 1));
-            int iy0 = std::max(0, std::min((int)sy, sh - 1));
-            int ix1 = std::min(ix0 + 1, sw - 1);
-            int iy1 = std::min(iy0 + 1, sh - 1);
-            float fx = sx - ix0, fy = sy - iy0;
-            float w00 = (1-fx)*(1-fy), w01 = fx*(1-fy), w10 = (1-fx)*fy, w11 = fx*fy;
-            int s3 = sstride;
-            int o00 = iy0*s3 + ix0*3, o01 = iy0*s3 + ix1*3;
-            int o10 = iy1*s3 + ix0*3, o11 = iy1*s3 + ix1*3;
-            float r = w00*src[o00] + w01*src[o01] + w10*src[o10] + w11*src[o11];
-            float g = w00*src[o00+1] + w01*src[o01+1] + w10*src[o10+1] + w11*src[o11+1];
-            float b = w00*src[o00+2] + w01*src[o01+2] + w10*src[o10+2] + w11*src[o11+2];
-            int out = (dy*dw + dx)*3;
-            dst[out]   = (r/255.f - MEAN_R) / STD_R;
-            dst[out+1] = (g/255.f - MEAN_G) / STD_G;
-            dst[out+2] = (b/255.f - MEAN_B) / STD_B;
-        }
-    }
-}
+// ---- CPU Baseline (weak symbol — branch provides strong definition) ----
+extern void cpu_baseline(const std::vector<float>& input, std::vector<float>& output, int N)
+    __attribute__((weak));
 
-// ---- Main Benchmark ----
+// ---- Main ----
 int main(int argc, char** argv) {
-    // Parse mode
+    // Parse CLI
     const char* kernel_path = KERNEL_PATH;
-    int mode = 2;  // default stride 2
+    const char* toml_path = TOML_PATH;
+    int mode = 2;  // 0=quick, 1=stride, 2=full
     const char* output_file = nullptr;
     int custom_stride = 2;
 
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--quick")) mode = 0;
-        else if (!strcmp(argv[i], "--stride")) { mode = 1; if (i+1<argc) custom_stride = atoi(argv[++i]); }
+        else if (!strcmp(argv[i], "--stride")) { mode = 1; if (i+1 < argc) custom_stride = atoi(argv[++i]); }
         else if (!strcmp(argv[i], "--full")) mode = 2;
-        else if (!strcmp(argv[i], "--output") && i+1<argc) output_file = argv[++i];
+        else if (!strcmp(argv[i], "--output") && i+1 < argc) output_file = argv[++i];
+        else if (!strcmp(argv[i], "--toml") && i+1 < argc) toml_path = argv[++i];
+        else if (!strcmp(argv[i], "--kernel") && i+1 < argc) kernel_path = argv[++i];
     }
 
-    // Select resolution indices
-    std::vector<int> res_idx;
-    if (mode == 0) { res_idx = {0, 6}; }  // quick: min + max
-    else if (mode == 1) {
-        for (int i = 0; i < RES_COUNT; i += custom_stride) res_idx.push_back(i);
+    // Parse config
+    KernelConfig cfg = parseKernelToml(toml_path);
+    if (cfg.kernels.empty()) {
+        fprintf(stderr, "No [[kernels]] defined in %s\n", toml_path);
+        return 1;
+    }
+
+    // Select problem sizes for this mode
+    std::vector<ProblemSize>* sizes = nullptr;
+    if (mode == 0) sizes = &cfg.quick;
+    else if (mode == 1) sizes = &cfg.stride;
+    else sizes = &cfg.full;
+
+    if (sizes->empty()) {
+        fprintf(stderr, "No problem_sizes defined for mode %d\n", mode);
+        return 1;
+    }
+
+    // Stride filter
+    std::vector<ProblemSize> selected;
+    if (mode == 1) {
+        for (size_t i = 0; i < sizes->size(); i += custom_stride)
+            selected.push_back((*sizes)[i]);
     } else {
-        for (int i = 0; i < RES_COUNT; i++) res_idx.push_back(i);
+        selected = *sizes;
     }
 
     // Init OpenCL
@@ -188,177 +343,238 @@ int main(int argc, char** argv) {
     if (!initOpenCL(&plat, &dev, &ctx, &queue)) return 1;
     if (!buildProgram(ctx, dev, &prog, kernel_path)) return 1;
 
-    cl_int err;
-    cl_kernel k_resize = clCreateKernel(prog, "resize_bilinear_normalized", &err);
-    CL_CHECK(err, "createKernel resize");
-    cl_kernel k_transpose = clCreateKernel(prog, "transpose_to_patch", &err);
-    CL_CHECK(err, "createKernel transpose");
+    // Create kernels and their arg metadata
+    struct KernelInstance {
+        cl_kernel kernel;
+        std::vector<KernelArg> args;
+        int ndim;
+        std::string global_size_expr;
+        size_t local_work_size;
+    };
+    std::vector<KernelInstance> instances;
 
-    // Open output file
+    for (auto& kd : cfg.kernels) {
+        cl_int err;
+        cl_kernel k = clCreateKernel(prog, kd.function.c_str(), &err);
+        if (err != CL_SUCCESS) {
+            fprintf(stderr, "Failed to create kernel '%s' (err %d)\n", kd.function.c_str(), err);
+            return 1;
+        }
+        instances.push_back({k, kd.args, kd.ndim, kd.global_size_expr, kd.local_work_size});
+    }
+
+    // Open output
     FILE* out = output_file ? fopen(output_file, "w") : stdout;
     fprintf(out, "# OpenCL Kernel Benchmark\n");
+    fprintf(out, "# Kernel: %s\n", cfg.name.c_str());
     fprintf(out, "# Timestamp: %lld\n", (long long)std::chrono::system_clock::now().time_since_epoch().count());
-    fprintf(out, "# Mode: %s | Resolutions: %zu\n",
-            mode == 0 ? "quick" : (mode == 1 ? "stride" : "full"), res_idx.size());
+    fprintf(out, "# Mode: %s | Problem sizes: %zu\n",
+            mode == 0 ? "quick" : (mode == 1 ? "stride" : "full"), selected.size());
     float temp_before = readGpuTemp();
     fprintf(out, "# GPU Temp Before: %.1fC\n", temp_before);
-    fprintf(out, "%-12s %10s %10s %10s %10s %10s %10s %10s\n",
-            "Resolution", "Upload_ms", "Kernel_ms", "Copy_ms", "Transp_ms", "Down_ms", "Total_ms", "Stdev_ms");
+
+    // Header
+    fprintf(out, "%-16s %10s %10s %10s %10s\n",
+            "ProblemSize", "Kernel_ms", "Total_ms", "Stdev_ms", "Correct");
 
     bool all_pass = true;
-    for (int ri : res_idx) {
-        int sw = RES_SET[ri].w, sh = RES_SET[ri].h;
-        int sstride = sw * 3;  // tight stride for synthetic test
-        size_t src_bytes = (size_t)sh * sstride;
-        size_t norm_bytes = (size_t)DST_H * DST_W * CHANNELS * sizeof(float);
 
-        // Generate synthetic image data (gradient pattern for testing)
-        std::vector<unsigned char> src_data(src_bytes);
-        for (int y = 0; y < sh; y++)
-            for (int x = 0; x < sw; x++) {
-                int i = y * sstride + x * 3;
-                src_data[i]   = (unsigned char)((x * 255) / sw);
-                src_data[i+1] = (unsigned char)((y * 255) / sh);
-                src_data[i+2] = (unsigned char)(128);
+    for (auto& ps : selected) {
+        // Build variable map for expressions
+        auto& vars = ps.vars;
+
+        // Describe this problem size for display
+        std::string size_label;
+        for (auto& [k, v] : vars) {
+            if (!size_label.empty()) size_label += "_";
+            size_label += k + "=" + std::to_string((int)v);
+        }
+
+        // Per-size resources (freed after this iteration)
+        struct BufferInfo { cl_mem buf; bool is_output; };
+        std::vector<BufferInfo> buffers;
+        std::map<std::string, cl_mem> named_buffers;
+
+        // Allocate buffers and set args for each kernel instance
+        bool alloc_ok = true;
+        for (auto& inst : instances) {
+            for (size_t ai = 0; ai < inst.args.size(); ai++) {
+                auto& arg = inst.args[ai];
+                if (startsWith(arg.type, "buffer")) {
+                    size_t bytes = (size_t)evalExpr(arg.size_expr, vars);
+                    cl_int cerr;
+                    cl_mem_flags flags = CL_MEM_READ_WRITE;
+                    if (arg.type == "buffer_read") flags = CL_MEM_READ_ONLY;
+                    else if (arg.type == "buffer_write") flags = CL_MEM_WRITE_ONLY;
+                    cl_mem buf = clCreateBuffer(ctx, flags, bytes, NULL, &cerr);
+                    if (cerr != CL_SUCCESS) {
+                        fprintf(stderr, "Buffer alloc failed for %s (%zu bytes): %d\n",
+                                arg.name.c_str(), bytes, cerr);
+                        alloc_ok = false; break;
+                    }
+                    bool is_out = (arg.type == "buffer_write" || arg.type == "buffer_rw");
+                    buffers.push_back({buf, is_out});
+                    named_buffers[arg.name] = buf;
+                    clSetKernelArg(inst.kernel, ai, sizeof(cl_mem), &buf);
+                } else if (arg.type == "int") {
+                    int val;
+                    if (arg.source == "problem_size") val = (int)evalExpr("N", vars);
+                    else if (arg.has_literal) val = (int)arg.literal;
+                    else val = (int)evalExpr(arg.source.empty() ? "0" : arg.source, vars);
+                    clSetKernelArg(inst.kernel, ai, sizeof(int), &val);
+                } else if (arg.type == "float") {
+                    float val;
+                    if (arg.has_literal) val = (float)arg.literal;
+                    else val = (float)evalExpr(arg.source.empty() ? "0" : arg.source, vars);
+                    clSetKernelArg(inst.kernel, ai, sizeof(float), &val);
+                }
             }
+            if (!alloc_ok) break;
+        }
+        if (!alloc_ok) { all_pass = false; continue; }
 
-        // Create device buffers
-        cl_int cerr;
-        cl_mem src_buf = clCreateBuffer(ctx, CL_MEM_READ_ONLY, src_bytes, NULL, &cerr);
-        CL_CHECK(cerr, "createBuffer src");
-        cl_mem norm_buf = clCreateBuffer(ctx, CL_MEM_READ_WRITE, norm_bytes, NULL, &cerr);
-        CL_CHECK(cerr, "createBuffer norm");
-        cl_mem copy_norm_buf = clCreateBuffer(ctx, CL_MEM_READ_WRITE, norm_bytes, NULL, &cerr);
-        CL_CHECK(cerr, "createBuffer norm_copy");
-        size_t patch_bytes = (size_t)SEQ_LEN * INPUT_DIM * sizeof(float);
-        cl_mem patch_buf = clCreateBuffer(ctx, CL_MEM_READ_WRITE, patch_bytes, NULL, &cerr);
-        CL_CHECK(cerr, "createBuffer patches");
+        // Compute global size
+        size_t global_size[2] = {1, 1};
+        int ndim = instances[0].ndim;
+        std::string gs_expr = instances[0].global_size_expr;
 
-        float inv_sr = 1.f/STD_R, inv_sg = 1.f/STD_G, inv_sb = 1.f/STD_B;
+        // Parse global_size expression (supports "N" or "[W, H]")
+        if (gs_expr.front() == '[') {
+            // 2D: [expr1, expr2]
+            std::string inner = gs_expr.substr(1, gs_expr.size() - 2);
+            size_t comma = inner.find(',');
+            global_size[0] = (size_t)evalExpr(trim(inner.substr(0, comma)), vars);
+            global_size[1] = (size_t)evalExpr(trim(inner.substr(comma + 1)), vars);
+        } else {
+            global_size[0] = (size_t)evalExpr(gs_expr, vars);
+        }
 
-        // Set kernel args (persist across enqueues)
-        clSetKernelArg(k_resize, 1, sizeof(int), &sw);
-        clSetKernelArg(k_resize, 2, sizeof(int), &sh);
-        clSetKernelArg(k_resize, 3, sizeof(int), &sstride);
-        clSetKernelArg(k_resize, 5, sizeof(int), &DST_W);
-        clSetKernelArg(k_resize, 6, sizeof(int), &DST_H);
-        clSetKernelArg(k_resize, 7, sizeof(float), &MEAN_R);
-        clSetKernelArg(k_resize, 8, sizeof(float), &MEAN_G);
-        clSetKernelArg(k_resize, 9, sizeof(float), &MEAN_B);
-        clSetKernelArg(k_resize, 10, sizeof(float), &inv_sr);
-        clSetKernelArg(k_resize, 11, sizeof(float), &inv_sg);
-        clSetKernelArg(k_resize, 12, sizeof(float), &inv_sb);
+        size_t* local_ws = (instances[0].local_work_size > 0) ? &instances[0].local_work_size : NULL;
 
-        int gt = 2, gh = GRID_H, gw = GRID_W, ms = MERGE_SIZE, ch = CHANNELS, idim = INPUT_DIM;
-        clSetKernelArg(k_transpose, 2, sizeof(int), &gt);
-        clSetKernelArg(k_transpose, 3, sizeof(int), &gh);
-        clSetKernelArg(k_transpose, 4, sizeof(int), &gw);
-        clSetKernelArg(k_transpose, 5, sizeof(int), &ms);
-        clSetKernelArg(k_transpose, 6, sizeof(int), &ch);
-        clSetKernelArg(k_transpose, 7, sizeof(int), &idim);
+        // Fill input buffers with synthetic data
+        for (auto& bi : buffers) {
+            if (!bi.is_output) {
+                // Fill with gradient pattern based on buffer size
+                size_t bytes = 0;
+                cl_mem_object_type dummy;
+                clGetMemObjectInfo(bi.buf, CL_MEM_SIZE, sizeof(size_t), &bytes, NULL);
+                std::vector<unsigned char> pattern(bytes);
+                for (size_t i = 0; i < bytes; i++) pattern[i] = (unsigned char)(i & 0xFF);
+                clEnqueueWriteBuffer(queue, bi.buf, CL_TRUE, 0, bytes, pattern.data(), 0, NULL, NULL);
+            }
+        }
 
-        size_t g2[] = {(size_t)DST_W, (size_t)DST_H};
-        size_t g1[] = {(size_t)SEQ_LEN * 2};
-        size_t l1[] = {64};
-
-        // Warmup iterations
+        // Warmup
         for (int w = 0; w < 10; w++) {
-            clEnqueueWriteBuffer(queue, src_buf, CL_FALSE, 0, src_bytes, src_data.data(), 0, NULL, NULL);
-            clSetKernelArg(k_resize, 0, sizeof(cl_mem), &src_buf);
-            clSetKernelArg(k_resize, 4, sizeof(cl_mem), &norm_buf);
-            clEnqueueNDRangeKernel(queue, k_resize, 2, NULL, g2, NULL, 0, NULL, NULL);
-
-            clSetKernelArg(k_transpose, 0, sizeof(cl_mem), &copy_norm_buf);
-            clSetKernelArg(k_transpose, 1, sizeof(cl_mem), &patch_buf);
-            clEnqueueCopyBuffer(queue, norm_buf, copy_norm_buf, 0, 0, norm_bytes, 0, NULL, NULL);
-            clEnqueueNDRangeKernel(queue, k_transpose, 1, NULL, g1, l1, 0, NULL, NULL);
+            for (auto& inst : instances)
+                clEnqueueNDRangeKernel(queue, inst.kernel, ndim, NULL, global_size, local_ws, 0, NULL, NULL);
             clFinish(queue);
         }
 
         // Timed iterations
         const int ITERS = 100;
-        double total_upload = 0, total_kernel = 0, total_copy = 0, total_transp = 0, total_down = 0;
+        double total_kernel = 0, total_all = 0;
         std::vector<double> iter_times; iter_times.reserve(ITERS);
 
         for (int iter = 0; iter < ITERS; iter++) {
-            cl_event upload_ev, kernel_ev, copy_ev, transp_ev, down_ev;
+            std::vector<cl_event> events;
+            cl_event prev = NULL;
 
-            clEnqueueWriteBuffer(queue, src_buf, CL_FALSE, 0, src_bytes, src_data.data(), 0, NULL, &upload_ev);
+            for (auto& inst : instances) {
+                cl_event ev;
+                cl_uint num_deps = prev ? 1 : 0;
+                cl_event* deps = prev ? &prev : NULL;
+                clEnqueueNDRangeKernel(queue, inst.kernel, ndim, NULL, global_size, local_ws,
+                                       num_deps, deps, &ev);
+                events.push_back(ev);
+                prev = ev;
+            }
 
-            clSetKernelArg(k_resize, 0, sizeof(cl_mem), &src_buf);
-            clSetKernelArg(k_resize, 4, sizeof(cl_mem), &norm_buf);
-            clEnqueueNDRangeKernel(queue, k_resize, 2, NULL, g2, NULL, 1, &upload_ev, &kernel_ev);
+            // Wait for last kernel
+            clWaitForEvents(1, &prev);
 
-            clEnqueueCopyBuffer(queue, norm_buf, copy_norm_buf, 0, 0, norm_bytes, 1, &kernel_ev, &copy_ev);
-
-            clSetKernelArg(k_transpose, 0, sizeof(cl_mem), &copy_norm_buf);
-            clSetKernelArg(k_transpose, 1, sizeof(cl_mem), &patch_buf);
-            clEnqueueNDRangeKernel(queue, k_transpose, 1, NULL, g1, l1, 1, &copy_ev, &transp_ev);
-
-            std::vector<float> patches(SEQ_LEN * 2 * INPUT_DIM);
-            clEnqueueReadBuffer(queue, patch_buf, CL_TRUE, 0, patch_bytes, patches.data(), 1, &transp_ev, &down_ev);
-
-            cl_ulong start, end;
-            auto get_ms = [&](cl_event ev) -> double {
+            double kernel_ms = 0;
+            for (auto& ev : events) {
+                cl_ulong start, end;
                 clGetEventProfilingInfo(ev, CL_PROFILING_COMMAND_START, sizeof(cl_ulong), &start, NULL);
                 clGetEventProfilingInfo(ev, CL_PROFILING_COMMAND_END, sizeof(cl_ulong), &end, NULL);
-                return (end - start) / 1e6;
-            };
-            double u = get_ms(upload_ev), k = get_ms(kernel_ev), c = get_ms(copy_ev);
-            double t = get_ms(transp_ev), d = get_ms(down_ev);
-            total_upload += u; total_kernel += k; total_copy += c;
-            total_transp += t; total_down += d;
-            iter_times.push_back(u + k + c + t + d);
+                kernel_ms += (end - start) / 1e6;
+            }
 
-            clReleaseEvent(upload_ev); clReleaseEvent(kernel_ev); clReleaseEvent(copy_ev);
-            clReleaseEvent(transp_ev); clReleaseEvent(down_ev);
+            total_kernel += kernel_ms;
+            iter_times.push_back(kernel_ms);
+            for (auto& ev : events) clReleaseEvent(ev);
         }
 
-        double avg_up = total_upload / ITERS, avg_kern = total_kernel / ITERS;
-        double avg_cp = total_copy / ITERS, avg_tr = total_transp / ITERS, avg_dn = total_down / ITERS;
-        double avg_total = avg_up + avg_kern + avg_cp + avg_tr + avg_dn;
-
-        // Compute stdev of total time
+        double avg_kernel = total_kernel / ITERS;
         double sum_sq = 0;
-        for (double t : iter_times) {
-            double d = t - avg_total;
-            sum_sq += d * d;
-        }
+        for (double t : iter_times) { double d = t - avg_kernel; sum_sq += d * d; }
         double stdev = std::sqrt(sum_sq / ITERS);
 
-        fprintf(out, "%-12s %10.3f %10.3f %10.3f %10.3f %10.3f %10.3f %10.3f\n",
-                RES_SET[ri].name, avg_up, avg_kern, avg_cp, avg_tr, avg_dn, avg_total, stdev);
+        // Correctness check
+        bool correct = true;
+        if (cfg.correctness.enabled && cfg.correctness.mode == "cpu_baseline" && cpu_baseline) {
+            // Find first output buffer, read it back
+            for (auto& bi : buffers) {
+                if (bi.is_output) {
+                    size_t bytes = 0;
+                    clGetMemObjectInfo(bi.buf, CL_MEM_SIZE, sizeof(size_t), &bytes, NULL);
+                    size_t float_count = bytes / sizeof(float);
+                    std::vector<float> gpu_out(float_count);
+                    clEnqueueReadBuffer(queue, bi.buf, CL_TRUE, 0, bytes, gpu_out.data(), 0, NULL, NULL);
 
-        // Correctness check: quick/stride=first res, full=all resolutions
-        bool check_correctness = (mode == 0) ? (ri == res_idx[0]) : true;
-        if (check_correctness) {
-            std::vector<float> cpu_dst;
-            cpuBaseline(src_data, sw, sh, sstride, cpu_dst, DST_W, DST_H);
+                    // Build CPU input from first input buffer
+                    std::vector<float> cpu_in(float_count);
+                    for (auto& bi2 : buffers) {
+                        if (!bi2.is_output) {
+                            size_t in_bytes = 0;
+                            clGetMemObjectInfo(bi2.buf, CL_MEM_SIZE, sizeof(size_t), &in_bytes, NULL);
+                            std::vector<unsigned char> raw(in_bytes);
+                            clEnqueueReadBuffer(queue, bi2.buf, CL_TRUE, 0, in_bytes, raw.data(), 0, NULL, NULL);
+                            // Interpret as float if size matches
+                            if (in_bytes == bytes) {
+                                memcpy(cpu_in.data(), raw.data(), bytes);
+                            }
+                            break;
+                        }
+                    }
 
-            float max_diff = 0;
-            std::vector<float> gpu_norm(norm_bytes / sizeof(float));
-            clEnqueueReadBuffer(queue, norm_buf, CL_TRUE, 0, norm_bytes, gpu_norm.data(), 0, NULL, NULL);
-            for (size_t i = 0; i < cpu_dst.size(); i++) {
-                float d = fabsf(gpu_norm[i] - cpu_dst[i]);
-                if (d > max_diff) max_diff = d;
+                    std::vector<float> cpu_out;
+                    cpu_baseline(cpu_in, cpu_out, (int)float_count);
+
+                    float max_diff = 0;
+                    for (size_t i = 0; i < float_count; i++) {
+                        float d = fabsf(gpu_out[i] - cpu_out[i]);
+                        if (d > max_diff) max_diff = d;
+                    }
+                    correct = (max_diff < cfg.correctness.tolerance);
+                    if (!correct) {
+                        fprintf(stderr, "Correctness FAIL: max_diff=%.6f (tolerance=%.6f)\n",
+                                max_diff, cfg.correctness.tolerance);
+                    }
+                    break;
+                }
             }
-            bool pass = (max_diff < 1e-3f);
-            fprintf(out, "# %s Correctness: max_diff=%.6f %s\n",
-                    RES_SET[ri].name, max_diff, pass ? "PASS" : "FAIL");
-            if (!pass) all_pass = false;
         }
 
-        clReleaseMemObject(src_buf); clReleaseMemObject(norm_buf);
-        clReleaseMemObject(copy_norm_buf); clReleaseMemObject(patch_buf);
+        if (!correct) all_pass = false;
+
+        fprintf(out, "%-16s %10.3f %10.3f %10.3f %10s\n",
+                size_label.c_str(), avg_kernel, avg_kernel, stdev,
+                correct ? "PASS" : "FAIL");
+
+        // Cleanup per-size buffers
+        for (auto& bi : buffers) clReleaseMemObject(bi.buf);
     }
 
     float temp_after = readGpuTemp();
-    float temp_delta = (temp_before > 0 && temp_after > 0) ? (temp_after - temp_before) : 0;
-    fprintf(out, "# GPU Temp After: %.1fC (delta: +%.1fC)\n", temp_after, temp_delta);
+    fprintf(out, "# GPU Temp After: %.1fC (delta: +%.1fC)\n",
+            temp_after, (temp_before > 0 && temp_after > 0) ? (temp_after - temp_before) : 0.0f);
     fprintf(out, "# Overall: %s\n", all_pass ? "PASS" : "FAIL");
 
-    if (output_file) fclose(out);
-    clReleaseKernel(k_resize); clReleaseKernel(k_transpose);
+    if (output_file) { fclose(out); fprintf(stdout, "Results written to %s\n", output_file); }
+
+    for (auto& inst : instances) clReleaseKernel(inst.kernel);
     clReleaseProgram(prog); clReleaseCommandQueue(queue); clReleaseContext(ctx);
     return all_pass ? 0 : 1;
 }

@@ -38,6 +38,31 @@ Research Agent can use anysearch for OpenCL/Adreno documentation.
 ALL decisions go through Decision Agent (fresh spawn each time).
 No user prompts. No interactive pauses. Optimizer executes, Agents decide.
 
+## Kernel Configuration QA (Pre-requisite)
+
+**Before running `/optimize` or any optimization loop, the kernel configuration MUST be fully defined through QA interaction with the user.**
+
+This is a gate — the optimizer must NOT start until all items below are confirmed:
+
+| Item | Example |
+|------|---------|
+| Kernel function name(s) | `resize_bilinear_normalized`, `transpose_to_patch` |
+| Input/output buffer types and sizes | `uchar* src [h*stride]`, `float* dst [448*448*3]` |
+| Scalar parameters and their semantics | `src_w`, `src_h`, `mean_r`, `grid_h` |
+| NDRange dimensions | 2D `[dst_w, dst_h]` or 1D `[N]` |
+| Problem sizes for quick/stride/full | `[{320,240}, {1920,1080}]` |
+| Correctness check strategy | CPU baseline / gold-file / tolerance-only |
+| Numerical traps | Accumulator precision, saturation bounds |
+| Performance target or bottleneck hypothesis | Memory-bound? Compute-bound? Target latency? |
+
+**QA Flow:**
+1. User provides kernel.cl (or describes the operation)
+2. Optimizer asks clarifying questions for any ambiguous items above
+3. User confirms -> Optimizer writes `kernel.toml`
+4. Only then: branch setup + `/optimize`
+
+**Never assume** kernel semantics, buffer shapes, or correctness criteria. If the kernel.cl signature is ambiguous, ask. If the user says "optimize this kernel" without config details, start the QA — do not guess.
+
 ## Agent Architecture
 
 ```
