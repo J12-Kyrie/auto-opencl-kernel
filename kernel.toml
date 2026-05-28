@@ -1,0 +1,92 @@
+# kernel.toml — resize_bilinear_normalized
+# Fused bilinear resize + ImageNet normalize: uchar RGB24 → float32
+
+[kernel]
+name = "resize_bilinear_normalized"
+description = "Fused bilinear resize + normalize: reads RGB24 uchar, outputs normalized float32"
+
+[[kernels]]
+function = "resize_bilinear_normalized"
+ndim = 2
+global_size = "[dst_w, dst_h]"
+local_work_size = 0
+
+# Buffer arguments
+[[kernels.args]]
+name = "src"
+type = "buffer_read"
+size = "src_stride * src_h"
+
+[[kernels.args]]
+name = "dst"
+type = "buffer_write"
+size = "dst_w * dst_h * 3 * 4"
+
+# Scalar int arguments
+[[kernels.args]]
+name = "src_width"
+type = "int"
+source = "src_w"
+
+[[kernels.args]]
+name = "src_height"
+type = "int"
+source = "src_h"
+
+[[kernels.args]]
+name = "src_stride"
+type = "int"
+source = "src_stride"
+
+[[kernels.args]]
+name = "dst_width"
+type = "int"
+source = "dst_w"
+
+[[kernels.args]]
+name = "dst_height"
+type = "int"
+source = "dst_h"
+
+# Scalar float arguments — ImageNet normalization constants
+[[kernels.args]]
+name = "mean_r"
+type = "float"
+value = 0.485
+
+[[kernels.args]]
+name = "mean_g"
+type = "float"
+value = 0.456
+
+[[kernels.args]]
+name = "mean_b"
+type = "float"
+value = 0.406
+
+[[kernels.args]]
+name = "inv_std_r"
+type = "float"
+value = 4.367
+
+[[kernels.args]]
+name = "inv_std_g"
+type = "float"
+value = 4.464
+
+[[kernels.args]]
+name = "inv_std_b"
+type = "float"
+value = 4.444
+
+# Problem sizes: all target 448x448 output (Qwen3ViL input)
+[problem_sizes]
+quick  = [{src_w=320, src_h=240, src_stride=960, dst_w=448, dst_h=448}, {src_w=1920, src_h=1080, src_stride=5760, dst_w=448, dst_h=448}]
+stride = [{src_w=320, src_h=240, src_stride=960, dst_w=448, dst_h=448}, {src_w=640, src_h=480, src_stride=1920, dst_w=448, dst_h=448}, {src_w=1280, src_h=720, src_stride=3840, dst_w=448, dst_h=448}, {src_w=1920, src_h=1080, src_stride=5760, dst_w=448, dst_h=448}]
+full   = [{src_w=320, src_h=240, src_stride=960, dst_w=448, dst_h=448}, {src_w=640, src_h=480, src_stride=1920, dst_w=448, dst_h=448}, {src_w=1280, src_h=720, src_stride=3840, dst_w=448, dst_h=448}, {src_w=1920, src_h=1080, src_stride=5760, dst_w=448, dst_h=448}]
+
+# Correctness verification
+[correctness]
+enabled = true
+mode = "cpu_baseline"
+tolerance = 0.01

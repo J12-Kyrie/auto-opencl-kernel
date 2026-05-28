@@ -1,51 +1,33 @@
-# LESSONS.md — Common GPU Optimization Knowledge (Main Branch)
+# LESSONS.md — resize_bilinear_normalized Optimization Log
 
-> Kernel-agnostic GPU optimization experience. Branch-specific lessons go in branch LESSONS.md.
-
-## Adreno 663 Hardware (QCS9075)
-
-### Confirmed Constraints
-- **read_imagef broken**: In-kernel read_imagef returns garbage for all formats (CL_FLOAT, CL_UNORM_INT8, CL_UNSIGNED_INT8, CL_BGRA). clEnqueueReadImage from host works correctly. Do NOT use image2d_t in OpenCL kernels on this GPU.
-- **Compiler auto-vectorizes uchar loads**: Manual vload4 on uchar has zero benefit. Trust the compiler.
-- **Driver auto-tunes work-group size**: Explicit WG size tuning (32/64/128/256) is flat within 1%. Pass NULL as local_work_size.
-- **Scalar architecture**: Not SIMD. vload3 on float decomposes to 3 scalar ld.global.f32 instructions — may be slower than direct indexing. Test before adopting.
-- **Occupancy dominates**: For memory-bound kernels, more work-items (higher WG count) beats per-WI code quality. Target ≥50 work-groups for latency hiding.
-
-### clGetEventProfilingInfo
-- May underreport H2D/D2H transfer time on Adreno. Event measures API enqueue, not DMA completion. Use total wall-clock time as primary metric.
-
-## Effective Optimization Techniques (Universal)
-
-### Always Try First
-- **Fused kernels**: Merge operations sharing the same NDRange iteration space. Single biggest win — eliminates intermediate H2D/D2H round-trips.
-- **Persistent GPU buffers**: Allocate once, reuse across frames. clCreateBuffer (~50-200us) adds up.
-
-### When Applicable
-- **Loop unrolling**: Beneficial when iteration count is small (<20) and compile-time known. Removes branch overhead.
-- **Precomputed base offsets**: Pull common address calculations out of inner loops. Reduces per-iteration integer arithmetic.
-
-## Ineffective Techniques on Adreno
-
-- image2d_t + read_imagef (driver bug — see above)
-- Manual vectorization of uchar loads (compiler does it)
-- Explicit work-group size tuning (driver does it)
-- vload3/vload4 on float data (scalar arch — no HW vector unit)
-
-## Branch LESSONS Template
-
-Branch-specific LESSONS.md should contain only:
-- Effective optimizations found for THIS kernel (with experiment numbers)
-- Ineffective optimizations specific to THIS kernel's workload
-- Numerical traps found during optimization
-
-Format:
-```markdown
 ## Effective Optimizations
-- [Exp 8] Loop unrolling in transpose: -13%
+- [Exp 8] 1D NDRange: **36% faster** (0.836→0.532ms). 2D grid dispatch has hidden overhead on Adreno 663.
+- [Exp 11] __restrict + #pragma unroll: **2.6% faster** (0.532→0.518ms).
+- [Exp 13] uchar4 vload4 vectorized loads: **39% faster** (0.518→0.314ms). Biggest single win.
+- [Exp 14] vload4 + vstore3 vectorized I/O: **15% faster** (0.314→0.268ms).
 
 ## Ineffective Optimizations
-- [Exp 5] image2d_t: DEAD END (bug)
+- floor() removal: No change (compiler already optimizes)
+- Multiple pixels/work-item: Always slower (register pressure, 4 attempts)
+- Manual channel unroll: Slower than #pragma unroll
+- half precision: Fails correctness or no change (3 attempts)
+- __constant memory: No benefit for small param sets (2 attempts)
+- NULL local_work_size: Mixed — faster for small, slower for large
+- clamp vs min/max: Correctness FAIL on upscaling edge cases
+- reqd_work_group_size: No change
+- Reciprocal division: No change (compiler already optimizes)
+- Precomputed coordinates: Slower (extra global memory read > integer division cost)
+- 2D NDRange + vload4: Still slower than 1D
 
-## Numerical Traps
-- bf16 accumulator overflows at large seq_len
-```
+## Key Findings
+1. **1D NDRange > 2D NDRange** on Adreno 663 (36% faster)
+2. **vload4/vstore3 vectorized I/O is the biggest win** (54% combined)
+3. **__constant memory has no benefit** for small param sets
+4. **half precision fails correctness** for this workload
+5. **Multiple pixels/work-item always hurts** on Adreno (register pressure)
+6. **Don't use clamp(x, 0, width-2)** — boundary handling differs from max/min
+7. **Precomputed coordinates are slower** — extra memory read > integer division savings
+8. **The kernel is memory-bound** — further speedups need fundamental algorithm changes
+
+## Final Best: 0.267ms (1920x1080→448x448), 0.122ms (320x240→448x448)
+## Total speedup: 3.1x (0.836ms → 0.267ms)
